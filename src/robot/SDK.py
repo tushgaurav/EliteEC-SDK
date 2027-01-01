@@ -1,13 +1,335 @@
-import socket
+"""Socket client for the Elite Robots EC series control interface (port 8055).
+
+The :class:`Robot` class speaks the JSON-RPC protocol described in the
+"EC Series SDK-Socket Script Manual" and exposes every documented command as a
+method. Method names are the snake_case form of the manual's JSON-RPC method
+names (``getRobotState`` -> :meth:`Robot.get_robot_state`), and each method's
+docstring names the JSON-RPC method it sends.
+
+The camelCase methods that earlier versions of this SDK provided
+(``getStatus``, ``getVariable``, ``runJbi``, ...) are still available with
+their original return values.
+"""
+
+import collections
 import json
+import socket
+import threading
+import time
+from typing import Any, Dict, Optional
+
+from .enums import RobotState, to_enum
+from .exceptions import (
+    CommandError,
+    EliteError,
+    MethodNotFoundError,
+    RobotConnectionError,
+    RobotNotConnectedError,
+    RobotTimeoutError,
+)
+from .services import (
+    BackdriveService,
+    EthernetIPService,
+    ForceControlService,
+    ForceSensorService,
+    IOService,
+    KinematicsService,
+    MovementService,
+    ParamService,
+    ProfinetService,
+    SerialPortService,
+    ServoService,
+    SystemService,
+    TCIService,
+    TrajectoryService,
+    TransparentTransmissionService,
+)
+from .services.variables import VariableService
+
+_MAX_STALE_IDS = 4096
 
 
-class Robot:
-    def __init__(self, ip, port=8055):
+def _decode_result(result: Any) -> Any:
+    """The controller wraps results in a JSON string (``"result": "[1, 2]"``).
+
+    Decode it when possible; plain strings that are not JSON are returned as is.
+    """
+    if isinstance(result, str):
+        try:
+            return json.loads(result)
+        except ValueError:
+            return result
+    return result
+
+
+def _command_error(method: str, error: Any) -> CommandError:
+    if isinstance(error, dict):
+        code, message = error.get("code"), error.get("message", "")
+    else:
+        code, message = None, str(error)
+    cls = MethodNotFoundError if code == CommandError.METHOD_NOT_FOUND else CommandError
+    return cls(method, code, message)
+
+
+class Robot(
+    ServoService,
+    ParamService,
+    MovementService,
+    KinematicsService,
+    IOService,
+    VariableService,
+    TransparentTransmissionService,
+    SystemService,
+    TrajectoryService,
+    ProfinetService,
+    BackdriveService,
+    EthernetIPService,
+    ForceSensorService,
+    SerialPortService,
+    TCIService,
+    ForceControlService,
+):
+    """A connection to one EC series robot.
+
+    Example::
+
+        from robot import Robot
+
+        with Robot("192.168.1.200") as bot:      # connects, and disconnects on exit
+            print(bot.get_robot_state())
+            print(bot.get_tcp_pose())
+
+    Commands raise :class:`~robot.exceptions.CommandError` when the controller
+    rejects them, and :class:`~robot.exceptions.RobotConnectionError` when the
+    connection fails. Commands that the manual documents as returning
+    true/false return that value; check it for write and motion commands.
+
+    A ``Robot`` can be shared between threads: requests are serialised.
+
+    Args:
+        ip: The controller's IP address.
+        port: The control-interface port (8055).
+        timeout: Seconds to wait for the connection and for each reply.
+    """
+
+    def __init__(self, ip: str, port: int = 8055, timeout: float = 5.0):
         self.ip_address = ip
-        self.port = port
+        self.port = int(port)
+        self.timeout = timeout
         self.connect_success = False
+        self.sock: Optional[socket.socket] = None
+        self._buf = b""
+        self._next_id = 0
+        self._stale_ids = set()
+        self._stale_order = collections.deque()
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------------
+    # Connection
+    # ------------------------------------------------------------------
+
+    def connect(self) -> list:
+        '''
+        This function is used to establish a connection with the robot.
+
+        Returns:
+            list: [bool, str] -> [True, "Robot connected at IP (ACTUAL IP)"] or [False, "Cannot connect at IP (ACTUAL IP)"]
+        '''
+        with self._lock:
+            if self.sock is not None:
+                self._close()
+            try:
+                sock = socket.create_connection((self.ip_address, self.port), timeout=self.timeout)
+            except OSError as exc:
+                return [
+                    False,
+                    f"Cannot connect at IP:{self.ip_address}:{self.port} ({exc}). "
+                    "Check that the robot is powered on and reachable from this system.",
+                ]
+            sock.settimeout(self.timeout)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            self.sock = sock
+            self.connect_success = True
+            self._buf = b""
+            self._stale_ids.clear()
+            self._stale_order.clear()
+            # Streaming reply settings are per session on the controller.
+            self._tt_response_enabled = True
+            self._push_pos_response = True
+            self._push_force_response = True
+            return [True, f"Robot connected at IP:{self.ip_address}"]
+
+    def disconnect(self) -> list:
+        '''
+        This function is used to disconnect from the robot.
+
+        Returns:
+            list: [bool, str] -> [True, "Robot Disconnect Success"]
+        '''
+        with self._lock:
+            if self.sock is not None:
+                self._close()
+                return [True, "Robot Disconnect Success"]
+            self.connect_success = False
+            return [True, "Robot Disconnect Success, Robot was already disconnected."]
+
+    @property
+    def is_connected(self) -> bool:
+        return self.connect_success and self.sock is not None
+
+    def __enter__(self):
+        if not self.is_connected:
+            ok, message = self.connect()
+            if not ok:
+                raise RobotConnectionError(message)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.disconnect()
+
+    def _close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
         self.sock = None
+        self.connect_success = False
+        self._buf = b""
+
+    # ------------------------------------------------------------------
+    # JSON-RPC transport
+    # ------------------------------------------------------------------
+
+    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Any:
+        """Send any JSON-RPC command and return its decoded result.
+
+        Use this for commands that do not have a dedicated method yet.
+
+        Args:
+            method: JSON-RPC method name, exactly as in the manual.
+            params: Parameters as a dict, or None.
+            timeout: Seconds to wait for the reply (defaults to ``self.timeout``).
+
+        Raises:
+            RobotNotConnectedError: :meth:`connect` has not succeeded.
+            CommandError: The controller returned an error.
+            RobotTimeoutError: No reply within the timeout.
+            RobotConnectionError: The connection failed.
+        """
+        response = self._request(method, params, timeout)
+        if "error" in response:
+            raise _command_error(method, response["error"])
+        if "result" not in response:
+            raise RobotConnectionError(f"Malformed reply to {method}: {response!r}")
+        return _decode_result(response["result"])
+
+    def send_only(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
+        """Send a command without waiting for a reply.
+
+        For the streaming commands whose reply has been switched off
+        (``tt_put_servo_joint_to_buf``, ``push_pos``, ``push_external_force``).
+        """
+        with self._lock:
+            self._require_connection()
+            request_id = self._new_id()
+            self._mark_stale(request_id)  # discard a reply if one arrives anyway
+            try:
+                self.sock.sendall(self._encode(method, params, request_id))
+            except OSError as exc:
+                self._close()
+                raise RobotConnectionError(f"Connection lost while sending {method}: {exc}") from exc
+
+    def _require_connection(self):
+        if not self.is_connected:
+            raise RobotNotConnectedError(f"Robot not connected at IP:{self.ip_address}. Call connect() first.")
+
+    def _new_id(self) -> int:
+        self._next_id = self._next_id % 2_000_000_000 + 1
+        return self._next_id
+
+    @staticmethod
+    def _encode(method: str, params: Optional[Dict[str, Any]], request_id: int) -> bytes:
+        message = {"jsonrpc": "2.0", "method": method, "params": params if params else [], "id": request_id}
+        return (json.dumps(message) + "\n").encode("utf-8")
+
+    def _mark_stale(self, request_id: int):
+        self._stale_ids.add(request_id)
+        self._stale_order.append(request_id)
+        if len(self._stale_order) > _MAX_STALE_IDS:
+            self._stale_ids.discard(self._stale_order.popleft())
+
+    def _request(self, method: str, params: Optional[Dict[str, Any]], timeout: Optional[float]) -> dict:
+        with self._lock:
+            self._require_connection()
+            request_id = self._new_id()
+            wait = self.timeout if timeout is None else timeout
+            try:
+                self.sock.sendall(self._encode(method, params, request_id))
+                deadline = time.monotonic() + wait
+                while True:
+                    message = self._read_message(deadline)
+                    reply_id = message.get("id") if isinstance(message, dict) else None
+                    if reply_id == request_id:
+                        return message
+                    if reply_id in self._stale_ids:
+                        # Late reply to an earlier timed-out or send-only request.
+                        self._stale_ids.discard(reply_id)
+                        continue
+                    if not isinstance(message, dict):
+                        raise RobotConnectionError(f"Unexpected reply to {method}: {message!r}")
+                    # Requests are serialised by the lock, so any other reply
+                    # belongs to this request.
+                    return message
+            except socket.timeout as exc:
+                self._mark_stale(request_id)
+                raise RobotTimeoutError(f"No reply to {method} within {wait} s") from exc
+            except OSError as exc:
+                self._close()
+                raise RobotConnectionError(f"Connection lost during {method}: {exc}") from exc
+            finally:
+                if self.sock is not None:
+                    self.sock.settimeout(self.timeout)
+
+    def _read_message(self, deadline: float):
+        """Return the next JSON message from the socket.
+
+        Messages end with a newline, and replies can be longer than one
+        ``recv`` call returns, so data is buffered until a message is complete.
+        """
+        while True:
+            newline = self._buf.find(b"\n")
+            if newline != -1:
+                line, self._buf = self._buf[:newline].strip(), self._buf[newline + 1 :]
+                if not line:
+                    continue
+                try:
+                    return json.loads(line.decode("utf-8"))
+                except ValueError as exc:
+                    raise RobotConnectionError(f"Invalid JSON from controller: {line[:200]!r}") from exc
+            if self._buf.strip():
+                # Tolerate a final message without its trailing newline.
+                try:
+                    message = json.loads(self._buf.decode("utf-8"))
+                except ValueError:
+                    pass
+                else:
+                    self._buf = b""
+                    return message
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout()
+            self.sock.settimeout(remaining)
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionResetError("controller closed the connection")
+            self._buf += chunk
+
+    # ------------------------------------------------------------------
+    # Legacy API (kept for backwards compatibility)
+    # ------------------------------------------------------------------
 
     def sendCMD(self, cmd, params=None, id=1):
         '''
@@ -21,74 +343,20 @@ class Robot:
         Attributes:
             cmd (string): The command that we want to send.
             params (dict): If the commands requires additional parameters, specify here.
+            id (int): Ignored. Request ids are now assigned automatically.
 
         '''
-        sock = self.sock
-
-        if (not params):
-            params = []
-        else:
-            params = json.dumps(params)
-        sendStr = "{{\"method\":\"{0}\",\"params\":{1} ,\"jsonrpc\":\"2.0\",\"id\":{2}}}".format(
-            cmd, params, id)+"\n"
-
         try:
-            sock.sendall(bytes(sendStr, "utf-8"))
-            ret = sock.recv(1024)
-            jdata = json.loads(str(ret, "utf-8"))
-            if ("result" in jdata.keys()):
-                return (True, json.loads(jdata["result"]), jdata["id"])
-            elif ("error" in jdata.keys()):
-                return (False, jdata["error"], jdata["id"])
-            else:
-                return (False, None, None)
-        except Exception as e:
+            response = self._request(cmd, params or None, None)
+        except EliteError:
             return (False, None, None)
+        if "result" in response:
+            return (True, _decode_result(response["result"]), response.get("id"))
+        if "error" in response:
+            return (False, response["error"], response.get("id"))
+        return (False, None, None)
 
-    def connect(self) -> list:
-        '''
-        This function is used to establish a connection with the robot.
-
-        Returns:
-            list: [bool, str] -> [True, "Robot connected at IP (ACTUAL IP)"] or [False, "Cannot connect at IP (ACTUAL IP)"]
-        '''
-        def connectETController(ip, port=8055):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                sock.connect((ip, port))
-                return (True, sock)
-            except Exception as e:
-                sock.close()
-                return (False,)
-
-        try:
-            conSuc, sock = connectETController(self.ip_address)
-        except:
-            return [False, f"Cannot connect at IP:{self.ip_address}, check if robot is powered ON and connected to this system."]
-
-        if conSuc:
-            self.connect_success = conSuc
-            self.sock = sock
-            return [True, f"Robot connected at IP:{self.ip_address}"]
-        else:
-            return [False, f"Cannot connect at IP:{self.ip_address}"]
-
-    def disconnect(self) -> list:
-        '''
-        This function is used to disconnect from the robot.
-
-        Returns:
-            list: [bool, str] -> [True, "Robot Disconnect Success"]
-        '''
-        if self.sock:
-            self.sock.close()
-            self.sock = None
-            return [True, "Robot Disconnect Success"]
-        else:
-            self.sock = None
-            return [True, "Robot Disconnect Success, Robot was already disconected."]
-
-    def execute(self, command: str, params: dict=None) -> list:
+    def execute(self, command: str, params: dict = None) -> list:
         '''
         This function is used to execute commands on the robot. Better version of the official sendCMD function.
 
@@ -98,24 +366,14 @@ class Robot:
 
         Returns:
             list: [int, str] -> [ID, "Result of the command"]
-        '''
-        if self.connect_success:
-            if (not params):
-                suc, result, id = self.sendCMD(command)
-            else:
-                suc, result, id = self.sendCMD(command, params)
 
-            if suc:
-                return [id, result]
-            else:
-                # Check if the not executed due to remote mode not enabled
-                if result["code"] == -32693:
-                    raise Exception(
-                        f"Robot must be in Remote Mode to execute {command}. Enable remote mode from the teach pendant.")
-                else:
-                    raise Exception(f"Can not execute: {result}")
-        else:
-            return [False, "Robot not connected."]
+        Raises:
+            RobotNotConnectedError: If the robot is not connected.
+        '''
+        response = self._request(command, params or None, None)
+        if "error" in response:
+            raise _command_error(command, response["error"])
+        return [response.get("id"), _decode_result(response.get("result"))]
 
     def getStatus(self) -> str:
         '''
@@ -131,20 +389,8 @@ class Robot:
             str: The status of the robot.
 
         '''
-        STATES = [
-            "STOP",
-            "PAUSE",
-            "EMERGENCY_STOP",
-            "RUNNING",
-            "ALARM",
-            "COLLISION",
-        ]
-
-        if self.connect_success:
-            _, result = self.execute("getRobotState")
-            return STATES[result]
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
+        state = to_enum(RobotState, self.call("getRobotState"))
+        return state.name if isinstance(state, RobotState) else str(state)
 
     def getRobotMode(self) -> str:
         '''
@@ -157,35 +403,19 @@ class Robot:
             str: The mode of the robot.
 
         '''
+        modes = ["TEACHING", "OPERATING", "REMOTE"]
+        mode = self.call("getRobotMode")
+        return modes[mode] if isinstance(mode, int) and 0 <= mode < len(modes) else str(mode)
 
-        MODES = [
-            "TEACHING",
-            "OPERATING",
-            "REMOTE"
-        ]
-
-        if self.connect_success:
-            _, result = self.execute("getRobotMode")
-            return MODES[result]
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-
-    # Collision Options
     def getCollisionStatus(self) -> bool:
         '''
         Get the collision status of the robot.
 
         Returns:
-            bool: True if collision is detected, False otherwise.
+            bool: True if collision detection is enabled, False otherwise.
 
         '''
-
-        if self.connect_success:
-            _, result = self.execute("getCollisionEnable")
-            return result == 1
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-
+        return self.get_collision_enable_status()
 
     def setCollisionDetection(self, status: bool) -> bool:
         '''
@@ -198,12 +428,7 @@ class Robot:
             bool: True if collision detection status is set, False otherwise.
 
         '''
-        if self.connect_success:
-            _, result = self.execute("setCollisionEnable", {"enable": status})
-            return result
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-        
+        return self.set_collision_enable(status)
 
     def getVariable(self, variable_type: str, variable_address: int) -> list:
         '''
@@ -216,18 +441,9 @@ class Robot:
         Returns:
             list: [int, str] -> [ID, Value of the variable]
         '''
+        return self.execute(f"get{variable_type}", {"addr": variable_address})
 
-        if self.connect_success:
-            suc, result, id = self.sendCMD(self.sock, f"get{variable_type}", {
-                                           "addr": variable_address})
-            if suc:
-                return [id, result]
-            else:
-                raise Exception(f"Can not get variable: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-
-    def setVariable(self, variable_type: str, variable_address: int, variable_value: int) -> list:
+    def setVariable(self, variable_type: str, variable_address: int, variable_value) -> list:
         '''
         This function is used to set the value of a variable from the robot.
 
@@ -239,15 +455,7 @@ class Robot:
         Returns:
             list: [int, str] -> [ID, Result of the command]
         '''
-        if self.connect_success:
-            suc, result, id = self.sendCMD(f"set{variable_type}", {
-                "addr": variable_address, "value": variable_value})
-            if suc:
-                return [id, result]
-            else:
-                raise Exception(f"Can not set variable: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
+        return self.execute(f"set{variable_type}", {"addr": variable_address, "value": variable_value})
 
     def setServoStatus(self, status: int) -> list:
         '''
@@ -259,15 +467,7 @@ class Robot:
         Returns:
             list: [int, str] -> [ID, Result of the command]
         '''
-        if self.connect_success:
-            suc, result, id = self.sendCMD(
-                self.sock, "set_servo_status", {"status": status})
-            if suc:
-                return [id, result]
-            else:
-                raise Exception(f"Can not set servo status: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
+        return self.execute("set_servo_status", {"status": int(status)})
 
     def stopOperation(self) -> bool:
         '''
@@ -276,47 +476,8 @@ class Robot:
         Returns:
             bool: True if the robot is stopped, False otherwise.
         '''
-        if self.connect_success:
-            suc, result, _ = self.execute("stop")
-            if suc:
-                return result
-            else:
-                raise Exception(f"Can not stop robot: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-    
-    def pause(self) -> bool:
-        '''
-        This function is used to pause the robot operation.
+        return self.stop()
 
-        Returns:
-            bool: True if the robot is paused, False otherwise.
-        '''
-        if self.connect_success:
-            suc, result, _ = self.execute("pause")
-            if suc:
-                return result
-            else:
-                raise Exception(f"Can not pause robot: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-    
-    def run(self) -> bool:
-        '''
-        This function is used to run the robot operation.
-
-        Returns:
-            bool: True if the robot is running, False otherwise.
-        '''
-        if self.connect_success:
-            suc, result, _ = self.execute("run")
-            if suc:
-                return result
-            else:
-                raise Exception(f"Can not run robot: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-        
     def setSpeed(self, speed) -> bool:
         '''
         This function is used to set the robot running speed.
@@ -327,13 +488,8 @@ class Robot:
         Returns:
             bool: True if the speed is set, False otherwise.
         '''
-        if self.connect_success:
-            id, result = self.execute("setSpeed", {"value": speed})
-            return result
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
-        
-    # JBI File Operations
+        return self.set_speed(speed)
+
     def checkJbiExist(self, jbi_filename: str) -> bool:
         '''
         This function is used to check if a jbi file exists on the robot.
@@ -344,12 +500,7 @@ class Robot:
         Returns:
             bool: True if the jbi file exists, False otherwise.
         '''
-        if self.connect_success:
-            id, result = self.execute(
-                "checkJbiExist", {"filename": jbi_filename})
-            return result == 1
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
+        return self.check_jbi_exist(jbi_filename)
 
     def runJbi(self, jbi_filename) -> list:
         '''
@@ -361,16 +512,9 @@ class Robot:
         Returns:
             list: [int, str] -> [ID, Result of the command]
         '''
-
-        if self.connect_success:
-            if self.checkJbiExist(jbi_filename):
-                id, result = self.execute(
-                    "runJbi", {"filename": jbi_filename})
-                return [id, result]
-            else:
-                raise Exception(f"Jbi file {jbi_filename} does not exist.")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
+        if not self.check_jbi_exist(jbi_filename):
+            raise EliteError(f"Jbi file {jbi_filename} does not exist.")
+        return self.execute("runJbi", {"filename": jbi_filename})
 
     def getJbiState(self) -> list:
         '''
@@ -379,17 +523,10 @@ class Robot:
         Returns:
             list: [int, str] -> [ID, Result of the command]
         '''
-        if self.connect_success:
-            suc, result, id = self.sendCMD(self.sock, "getJbiState")
-            if suc:
-                return [id, result]
-            else:
-                raise Exception(f"Can not get jbi state: {result}")
-        else:
-            raise Exception(f"Robot not connected at IP:{self.ip_address}")
+        return self.execute("getJbiState")
 
     def __repr__(self):
-        return f'Robot Object at IP:{self.ip_address}, Connection:{self.connect_success}'
+        return f"Robot Object at IP:{self.ip_address}, Connection:{self.connect_success}"
 
 
 if __name__ == "__main__":
